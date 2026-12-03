@@ -85,6 +85,7 @@ You may need to install the Python 3 and MySQL development headers and libraries
 
 * `$ sudo apt-get install python3-dev default-libmysqlclient-dev build-essential pkg-config`  # Debian / Ubuntu
 * `% sudo yum install python3-devel mysql-devel pkgconfig`  # Red Hat / CentOS
+* `% sudo zypper install python3-devel libmariadb-devel pkg-config`  # SLES/openSUSE
 
 Then you can install mysqlclient via pip now:
 
