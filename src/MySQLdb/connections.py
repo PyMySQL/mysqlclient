@@ -293,11 +293,15 @@ class Connection(_mysql.connection):
         """
         return (cursorclass or self.cursorclass)(self)
 
-    def query(self, query):
+    def query(self, query, query_attributes=None):
+        """Execute a query. Non-standard. Use cursor() and Cursor.execute().
+
+        query_attributes -- optional query attributes (see Cursor.execute()).
+        """
         # Since _mysql releases GIL while querying, we need immutable buffer.
         if isinstance(query, bytearray):
             query = bytes(query)
-        _mysql.connection.query(self, query)
+        _mysql.connection.query(self, query, query_attributes=query_attributes)
 
     def _bytes_literal(self, bs):
         assert isinstance(bs, (bytes, bytearray))

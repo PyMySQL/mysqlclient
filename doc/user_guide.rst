@@ -56,6 +56,7 @@ MySQL C API function mapping
 =================================== ==================================
  ``mysql_affected_rows()``          ``conn.affected_rows()``
  ``mysql_autocommit()``             ``conn.autocommit()``
+ ``mysql_bind_param()``             ``conn.query(query_attributes=)``
  ``mysql_character_set_name()``     ``conn.character_set_name()``
  ``mysql_close()``                  ``conn.close()``
  ``mysql_commit()``                 ``conn.commit()``
@@ -552,7 +553,7 @@ documentation using ``pydoc``.
 Cursor Objects
 ..............
 
-callproc(procname, args)
+callproc(procname, args, query_attributes=None)
       Calls stored procedure procname with the sequence of arguments
       in args. Returns the original arguments. Stored procedure
       support only works with MySQL-5.0 and newer.
@@ -699,6 +700,13 @@ Here we are inserting three rows of five values. Notice that there is
 a mix of types (strings, ints, floats) though we still only use
 ``%s``. And also note that we only included format strings for one
 row. MySQLdb picks those out and duplicates them for each row.
+
+``Cursor.execute()``, ``Cursor.executemany()``, ``Cursor.callproc()``,
+and ``Connection.query()`` accept an optional ``query_attributes``
+dict of names to str/bytes values. This non-standard extension sends
+the attributes with that statement only and requires a client library
+>= 8.0.23. See ``Cursor.execute()`` for server requirements and
+server-side access.
 
 Using and extending
 -------------------

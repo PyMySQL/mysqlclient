@@ -6,7 +6,12 @@ default, MySQLdb uses the Cursor class.
 
 import re
 
-from ._exceptions import InternalError, MySQLError, ProgrammingError
+from ._exceptions import (
+    InternalError,
+    MySQLError,
+    NotSupportedError,
+    ProgrammingError,
+)
 from .constants import CLIENT, CR
 
 _EXECUTEMANY_MULTI_SEPARATOR = b"\n;\n"
@@ -199,11 +204,31 @@ class BaseCursor:
             raise ProgrammingError("cursor closed")
         return con
 
-    def execute(self, query, args=None):
+    def execute(self, query, args=None, query_attributes=None):
         """Execute a query.
 
         query -- string, query to execute on server
         args -- optional sequence or mapping, parameters to use with query.
+        query_attributes -- optional dict of str, bytes, or bytearray
+            names to str, bytes, or bytearray values, sent as query
+            attributes applying only to this statement. Non-standard
+            extension. Requires a client library >= 8.0.23 (see
+            ``MySQLdb._mysql.HAVE_QUERY_ATTRIBUTES``); MariaDB Connector/C
+            does not provide ``mysql_bind_param()`` and raises
+            ``NotSupportedError``. Attributes are not sent to servers older
+            than 8.0.23 and can be read on the server with
+            ``mysql_query_attribute_string(name)`` (requires the
+            ``query_attributes`` component). They are cleared when the
+            statement finishes and do not modify the SQL text. The same
+            argument is accepted by executemany(), callproc(), and
+            Connection.query().
+
+            For example, to read an attribute on the server::
+
+                cursor.execute(
+                    "SELECT mysql_query_attribute_string('page')",
+                    query_attributes={"page": "/index"},
+                )
 
         Note: If args is a sequence, then %s must be used as the
         parameter placeholder in the query. If a mapping is used,
@@ -216,7 +241,9 @@ class BaseCursor:
         mogrified_query = self._mogrify(query, args)
 
         assert isinstance(mogrified_query, (bytes, bytearray))
-        res = self._query(mogrified_query)
+        res = self._call_maybe_with_query_attributes(
+            self._query, mogrified_query, query_attributes=query_attributes
+        )
         return res
 
     def _mogrify(self, query, args=None):
@@ -257,12 +284,17 @@ class BaseCursor:
         """
         return self._mogrify(query, args).decode(self._get_db().encoding)
 
-    def executemany(self, query, args):
+    def executemany(self, query, args, query_attributes=None):
         # type: (str, list) -> int
         """Execute a multi-row query.
 
         :param query: query to execute on server
         :param args:  Sequence of sequences or mappings.  It is used as parameter.
+        :param query_attributes: optional query attributes (see execute()).
+            With the multi-row INSERT optimization and the ``"multi"``
+            fallback, each generated statement packet is sent with the
+            attributes; with the ``"loop"`` fallback they are applied to
+            every iteration.
         :return: Number of rows affected, if any.
 
         This method improves performance on multiple-row INSERT and REPLACE.
@@ -287,6 +319,7 @@ class BaseCursor:
                 args,
                 self.max_stmt_length,
                 self._get_db().encoding,
+                query_attributes=query_attributes,
             )
 
         fallback = self.executemany_fallback
@@ -301,18 +334,20 @@ class BaseCursor:
             and db.client_flag & CLIENT.MULTI_STATEMENTS
             and _is_executemany_dml(query)
         ):
-            return self._do_execute_many_multi(query, args)
+            return self._do_execute_many_multi(query, args, query_attributes)
 
         rows = None
         for arg in args:
-            result = self.execute(query, arg)
+            result = self._call_maybe_with_query_attributes(
+                self.execute, query, arg, query_attributes=query_attributes
+            )
             rows = result if rows is None else rows + result
         if rows is None:
             return
         self.rowcount = rows
         return self.rowcount
 
-    def _do_execute_many_multi(self, query, args):
+    def _do_execute_many_multi(self, query, args, query_attributes=None):
         rows = 0
         statement_count = 0
         sql = bytearray()
@@ -325,7 +360,7 @@ class BaseCursor:
                 > self.max_multi_stmt_length
             ):
                 rows += self._execute_multi_statement_batch(
-                    bytes(sql), statement_count
+                    bytes(sql), statement_count, query_attributes
                 )
                 sql.clear()
                 statement_count = 0
@@ -335,20 +370,33 @@ class BaseCursor:
             statement_count += 1
         if not statement_count:
             return
-        rows += self._execute_multi_statement_batch(bytes(sql), statement_count)
+        rows += self._execute_multi_statement_batch(
+            bytes(sql), statement_count, query_attributes
+        )
         self.rowcount = rows
         return rows
 
-    def _execute_multi_statement_batch(self, query, statement_count):
+    def _execute_multi_statement_batch(
+        self, query, statement_count, query_attributes=None
+    ):
         """Execute and fully consume one generated multi-statement query."""
         if statement_count == 1:
-            return self.execute(query)
+            return self._call_maybe_with_query_attributes(
+                self.execute, query, query_attributes=query_attributes
+            )
 
         db = self._get_db()
         query_started = False
         try:
             query_started = True
-            self.execute(query)
+            try:
+                self._call_maybe_with_query_attributes(
+                    self.execute, query, query_attributes=query_attributes
+                )
+            except (TypeError, ValueError, NotSupportedError):
+                # Query attribute validation failed before anything was sent.
+                query_started = False
+                raise
             if self.description is not None:
                 self._raise_multi_statement_result_mismatch(db)
             rows = self.rowcount
@@ -413,7 +461,14 @@ class BaseCursor:
         )
 
     def _do_execute_many(
-        self, prefix, values, postfix, args, max_stmt_length, encoding
+        self,
+        prefix,
+        values,
+        postfix,
+        args,
+        max_stmt_length,
+        encoding,
+        query_attributes=None,
     ):
         if isinstance(prefix, str):
             prefix = prefix.encode(encoding)
@@ -433,21 +488,26 @@ class BaseCursor:
         for arg in args:
             v = self._mogrify(values, arg)
             if len(sql) + len(v) + len(postfix) + 1 > max_stmt_length:
-                rows += self.execute(sql + postfix)
+                rows += self._call_maybe_with_query_attributes(
+                    self.execute, sql + postfix, query_attributes=query_attributes
+                )
                 sql = bytearray(prefix)
             else:
                 sql += b","
             sql += v
-        rows += self.execute(sql + postfix)
+        rows += self._call_maybe_with_query_attributes(
+            self.execute, sql + postfix, query_attributes=query_attributes
+        )
         self.rowcount = rows
         return rows
 
-    def callproc(self, procname, args=()):
+    def callproc(self, procname, args=(), query_attributes=None):
         """Execute stored procedure procname with args
 
         procname -- string, name of procedure to execute on server
 
         args -- Sequence of parameters to use with procedure
+        query_attributes -- optional query attributes (see execute())
 
         Returns the original args.
 
@@ -486,16 +546,28 @@ class BaseCursor:
             procname_escaped,
             b",".join([b"@`_%s_%d`" % (procname_escaped, i) for i in range(len(args))]),
         )
-        self._query(q)
+        self._call_maybe_with_query_attributes(
+            self._query, q, query_attributes=query_attributes
+        )
         return args
 
-    def _query(self, q):
+    def _call_maybe_with_query_attributes(self, callback, *args, query_attributes=None):
+        if query_attributes is None:
+            return callback(*args)
+        return callback(*args, query_attributes=query_attributes)
+
+    def _query(self, q, query_attributes=None):
         db = self._get_db()
         self._result = None
         self.warning_count = 0
         self.rowcount = None
         self.lastrowid = None
-        db.query(q)
+        # Pass query_attributes only when given, so subclasses
+        # overriding query(query) keep working.
+        if query_attributes is None:
+            db.query(q)
+        else:
+            db.query(q, query_attributes=query_attributes)
         self._do_get_result(db)
         self._post_get_result()
         self._executed = q

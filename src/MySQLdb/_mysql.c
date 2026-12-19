@@ -52,6 +52,13 @@ PERFORMANCE OF THIS SOFTWARE.
 #define HAVE_MYSQL_OPT_LOCAL_INFILE_DIR
 #endif
 
+/* mysql_bind_param() is provided by the MySQL client library >= 8.0.23;
+ * MariaDB Connector/C does not provide it. */
+#if !defined(MARIADB_BASE_VERSION) && !defined(MARIADB_VERSION_ID) && \
+    MYSQL_VERSION_ID >= 80023
+#define HAVE_MYSQL_BIND_PARAM 1
+#endif
+
 #define PY_SSIZE_T_CLEAN 1
 #include "Python.h"
 
@@ -2247,27 +2254,231 @@ _mysql_ConnectionObject_ping(
     Py_RETURN_NONE;
 }
 
+/* The encoded bytes objects are kept alive in "owned" until the
+ * statement is sent; MYSQL_BIND points into them while the GIL is
+ * released. */
+typedef struct {
+    MYSQL_BIND *binds;
+    const char **names;
+    unsigned long *lengths;
+    PyObject *owned; /* list of bytes objects holding bind buffers */
+    Py_ssize_t count;
+} _mysql_query_attributes;
+
+static void
+_mysql_query_attributes_clear(_mysql_query_attributes *attrs)
+{
+    Py_CLEAR(attrs->owned);
+    PyMem_Free(attrs->binds);
+    PyMem_Free(attrs->names);
+    PyMem_Free(attrs->lengths);
+    memset(attrs, 0, sizeof(*attrs));
+}
+
+static PyObject *
+_mysql_query_attribute_bytes(PyObject *obj, const char *what,
+                             const char *encoding)
+{
+    if (PyUnicode_Check(obj))
+        return PyUnicode_AsEncodedString(obj, encoding, "strict");
+    if (PyBytes_Check(obj)) {
+        Py_INCREF(obj);
+        return obj;
+    }
+    if (PyByteArray_Check(obj))
+        return PyBytes_FromObject(obj);
+    PyErr_Format(PyExc_TypeError,
+        "query attribute %s must be str, bytes, or bytearray, not %.200s",
+        what, Py_TYPE(obj)->tp_name);
+    return NULL;
+}
+
+static int
+_mysql_prepare_query_attributes(PyObject *input,
+                                _mysql_query_attributes *attrs,
+                                const char *encoding)
+{
+    PyObject *items, *seq;
+    Py_ssize_t i, count;
+
+    memset(attrs, 0, sizeof(*attrs));
+    if (input == NULL || input == Py_None)
+        return 0;
+    if (!PyDict_Check(input)) {
+        PyErr_Format(PyExc_TypeError,
+            "query_attributes must be a dict, not %.200s",
+            Py_TYPE(input)->tp_name);
+        return -1;
+    }
+    items = PyDict_Items(input);
+    if (items == NULL)
+        return -1;
+    seq = PySequence_Fast(items, "query_attributes items");
+    Py_DECREF(items);
+    if (seq == NULL)
+        return -1;
+    count = PySequence_Fast_GET_SIZE(seq);
+    if (count == 0) {
+        Py_DECREF(seq);
+        return 0;
+    }
+    attrs->binds = PyMem_Calloc(count, sizeof(MYSQL_BIND));
+    attrs->names = PyMem_Calloc(count, sizeof(const char *));
+    attrs->lengths = PyMem_Calloc(count, sizeof(unsigned long));
+    attrs->owned = PyList_New(0);
+    if (attrs->binds == NULL || attrs->names == NULL ||
+        attrs->lengths == NULL || attrs->owned == NULL) {
+        Py_DECREF(seq);
+        _mysql_query_attributes_clear(attrs);
+        PyErr_NoMemory();
+        return -1;
+    }
+    for (i = 0; i < count; i++) {
+        PyObject *pair = PySequence_Fast_GET_ITEM(seq, i);
+        PyObject *pair_seq, *key, *value;
+        PyObject *key_bytes = NULL, *value_bytes = NULL;
+        pair_seq = PySequence_Fast(pair, "query attribute item");
+        if (pair_seq == NULL)
+            goto fail;
+        if (PySequence_Fast_GET_SIZE(pair_seq) != 2) {
+            Py_DECREF(pair_seq);
+            PyErr_SetString(PyExc_ValueError,
+                            "query attribute items must be name/value pairs");
+            goto fail;
+        }
+        key = PySequence_Fast_GET_ITEM(pair_seq, 0);
+        value = PySequence_Fast_GET_ITEM(pair_seq, 1);
+        key_bytes = _mysql_query_attribute_bytes(key, "name", encoding);
+        if (key_bytes == NULL) {
+            Py_DECREF(pair_seq);
+            goto fail;
+        }
+        value_bytes = _mysql_query_attribute_bytes(value, "value", encoding);
+        Py_DECREF(pair_seq);
+        if (value_bytes == NULL) {
+            Py_DECREF(key_bytes);
+            goto fail;
+        }
+        if (PyBytes_GET_SIZE(key_bytes) == 0) {
+            Py_DECREF(key_bytes);
+            Py_DECREF(value_bytes);
+            PyErr_SetString(PyExc_ValueError,
+                            "query attribute name must not be empty");
+            goto fail;
+        }
+        if (memchr(PyBytes_AS_STRING(key_bytes), '\0',
+                   PyBytes_GET_SIZE(key_bytes)) != NULL) {
+            Py_DECREF(key_bytes);
+            Py_DECREF(value_bytes);
+            PyErr_SetString(PyExc_ValueError,
+                            "query attribute name must not contain NUL bytes");
+            goto fail;
+        }
+        if (PyList_Append(attrs->owned, key_bytes) < 0 ||
+            PyList_Append(attrs->owned, value_bytes) < 0) {
+            Py_DECREF(key_bytes);
+            Py_DECREF(value_bytes);
+            goto fail;
+        }
+        Py_DECREF(key_bytes);
+        Py_DECREF(value_bytes);
+        attrs->binds[i].buffer_type = MYSQL_TYPE_STRING;
+        attrs->binds[i].buffer =
+            PyBytes_AS_STRING(PyList_GET_ITEM(attrs->owned, 2 * i + 1));
+        attrs->binds[i].length = &attrs->lengths[i];
+        attrs->lengths[i] = PyBytes_GET_SIZE(
+            PyList_GET_ITEM(attrs->owned, 2 * i + 1));
+        attrs->names[i] =
+            PyBytes_AS_STRING(PyList_GET_ITEM(attrs->owned, 2 * i));
+        attrs->count++;
+    }
+    Py_DECREF(seq);
+    return 0;
+  fail:
+    Py_DECREF(seq);
+    _mysql_query_attributes_clear(attrs);
+    return -1;
+}
+
+static int
+_mysql_bind_query_attributes(MYSQL *mysql, _mysql_query_attributes *attrs)
+{
+    if (attrs->count == 0)
+        return 0;
+#ifdef HAVE_MYSQL_BIND_PARAM
+    if (mysql_bind_param(mysql, (unsigned int)attrs->count,
+                         attrs->binds, attrs->names))
+        return -1;
+    return 0;
+#else
+    (void)mysql;
+    PyErr_SetString(_mysql_NotSupportedError,
+        "query attributes are not supported by the client library this "
+        "module was built against; rebuild against a MySQL client "
+        "library >= 8.0.23 to use them");
+    return -1;
+#endif
+}
+
+/* A query can fail before libmysql serializes the attributes, leaving bind
+ * state pointing at the caller's buffers; clear it before freeing them. */
+static void
+_mysql_clear_bound_params(MYSQL *mysql)
+{
+#ifdef HAVE_MYSQL_BIND_PARAM
+    mysql_bind_param(mysql, 0, NULL, NULL);
+#else
+    (void)mysql;
+#endif
+}
+
 static const char _mysql_ConnectionObject_query__doc__[] =
 "Execute a query. store_result() or use_result() will get the\n\
 result set, if any. Non-standard. Use cursor() to create a cursor,\n\
 then cursor.execute().\n\
+\n\
+query_attributes -- optional dict of str, bytes, or bytearray\n\
+names to str, bytes, or bytearray values, sent as query attributes\n\
+(mysql_bind_param()) applying only to this statement.\n\
 " ;
 
 static PyObject *
 _mysql_ConnectionObject_query(
     _mysql_ConnectionObject *self,
-    PyObject *args)
+    PyObject *args,
+    PyObject *kwargs)
 {
     char *query;
     Py_ssize_t len;
     int r;
+    PyObject *attributes = NULL;
+    _mysql_query_attributes attrs;
+    static char *kwlist[] = {"query", "query_attributes", NULL};
 
-    if (!PyArg_ParseTuple(args, "s#:query", &query, &len)) return NULL;
+    if (!PyArg_ParseTupleAndKeywords(args, kwargs, "s#|O:query", kwlist,
+                                     &query, &len, &attributes))
+        return NULL;
     BEGIN_CONNECTION_OPERATION(self, return _mysql_Exception(self));
 
+    if (_mysql_prepare_query_attributes(
+            attributes, &attrs, _get_encoding(&(self->connection))) < 0) {
+        END_CONNECTION_LOCK(self);
+        return NULL;
+    }
+    if (_mysql_bind_query_attributes(&(self->connection), &attrs) < 0) {
+        PyObject *ret = PyErr_Occurred()
+                            ? NULL
+                            : _mysql_Exception(self);
+        _mysql_query_attributes_clear(&attrs);
+        END_CONNECTION_LOCK(self);
+        return ret;
+    }
     Py_BEGIN_ALLOW_THREADS
     r = mysql_real_query(&(self->connection), query, len);
     Py_END_ALLOW_THREADS
+    if (attrs.count > 0)
+        _mysql_clear_bound_params(&(self->connection));
+    _mysql_query_attributes_clear(&attrs);
     if (r) {
         PyObject *ret = _mysql_Exception(self);
         END_CONNECTION_LOCK(self);
@@ -2285,19 +2496,41 @@ Use read_query_result() before calling store_result() or use_result()\n";
 static PyObject *
 _mysql_ConnectionObject_send_query(
     _mysql_ConnectionObject *self,
-    PyObject *args)
+    PyObject *args,
+    PyObject *kwargs)
 {
     char *query;
     Py_ssize_t len;
     int r;
+    PyObject *attributes = NULL;
+    _mysql_query_attributes attrs;
     MYSQL *mysql = &(self->connection);
+    static char *kwlist[] = {"query", "query_attributes", NULL};
 
-    if (!PyArg_ParseTuple(args, "s#:query", &query, &len)) return NULL;
+    if (!PyArg_ParseTupleAndKeywords(args, kwargs, "s#|O:send_query",
+                                     kwlist, &query, &len, &attributes))
+        return NULL;
     BEGIN_CONNECTION_OPERATION(self, return _mysql_Exception(self));
 
+    if (_mysql_prepare_query_attributes(
+            attributes, &attrs, _get_encoding(mysql)) < 0) {
+        END_CONNECTION_LOCK(self);
+        return NULL;
+    }
+    if (_mysql_bind_query_attributes(mysql, &attrs) < 0) {
+        PyObject *ret = PyErr_Occurred()
+                            ? NULL
+                            : _mysql_Exception(self);
+        _mysql_query_attributes_clear(&attrs);
+        END_CONNECTION_LOCK(self);
+        return ret;
+    }
     Py_BEGIN_ALLOW_THREADS
     r = mysql_send_query(mysql, query, len);
     Py_END_ALLOW_THREADS
+    if (attrs.count > 0)
+        _mysql_clear_bound_params(mysql);
+    _mysql_query_attributes_clear(&attrs);
     if (r) {
         PyObject *ret = _mysql_Exception(self);
         END_CONNECTION_LOCK(self);
@@ -2819,13 +3052,13 @@ static PyMethodDef _mysql_ConnectionObject_methods[] = {
     {
         "query",
         (PyCFunction)_mysql_ConnectionObject_query,
-        METH_VARARGS,
+        METH_VARARGS | METH_KEYWORDS,
         _mysql_ConnectionObject_query__doc__
     },
     {
         "send_query",
         (PyCFunction)_mysql_ConnectionObject_send_query,
-        METH_VARARGS,
+        METH_VARARGS | METH_KEYWORDS,
         _mysql_ConnectionObject_send_query__doc__,
     },
     {
@@ -3276,6 +3509,13 @@ PyInit__mysql(void)
                    (PyObject *)&_mysql_ConnectionObject_Type))
         goto error;
     Py_INCREF(&_mysql_ConnectionObject_Type);
+#ifdef HAVE_MYSQL_BIND_PARAM
+    if (PyDict_SetItemString(dict, "HAVE_QUERY_ATTRIBUTES", Py_True))
+        goto error;
+#else
+    if (PyDict_SetItemString(dict, "HAVE_QUERY_ATTRIBUTES", Py_False))
+        goto error;
+#endif
     if (PyDict_SetItemString(dict, "result",
                    (PyObject *)&_mysql_ResultObject_Type))
         goto error;

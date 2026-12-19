@@ -34,6 +34,7 @@ jobs:
           sudo systemctl start mysql.service
           mysql --version
           mysql -uroot -proot -e "CREATE DATABASE mysqldb_test"
+          mysql -uroot -proot -e "INSTALL COMPONENT 'file://component_query_attributes';"
 
       - uses: actions/checkout@v7.0.1
 

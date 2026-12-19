@@ -5,6 +5,7 @@ import pytest
 from configdb import connection_factory
 
 import MySQLdb.cursors
+from MySQLdb import _mysql
 from MySQLdb._exceptions import IntegrityError, InternalError, OperationalError
 from MySQLdb.constants import CLIENT, ER
 from MySQLdb.converters import conversions
@@ -378,9 +379,13 @@ def test_executemany_multi_streams_arguments():
             self.rowcount = 1
             return 1
 
-        def _execute_multi_statement_batch(self, query, statement_count):
+        def _execute_multi_statement_batch(
+            self, query, statement_count, query_attributes=None
+        ):
             if statement_count == 1:
-                return super()._execute_multi_statement_batch(query, statement_count)
+                return super()._execute_multi_statement_batch(
+                    query, statement_count, query_attributes
+                )
             calls.append(query)
             return statement_count
 
@@ -495,6 +500,32 @@ def test_executemany_multi_sql_error(args, expected_ids):
     assert conn.more_results() is False
     cursor.execute("SELECT id FROM executemany_multi_error ORDER BY id")
     assert tuple(row[0] for row in cursor.fetchall()) == expected_ids
+
+
+def test_executemany_multi_invalid_query_attributes_keeps_connection():
+    conn = connect(executemany_fallback="multi")
+    cursor = conn.cursor()
+    cursor.execute(
+        "CREATE TABLE executemany_multi_bad_attributes "
+        "(id int primary key, data int)"
+    )
+    _tables.append("executemany_multi_bad_attributes")
+    cursor.execute(
+        "INSERT INTO executemany_multi_bad_attributes VALUES (1, 0), (2, 0)"
+    )
+
+    with pytest.raises(TypeError):
+        cursor.executemany(
+            "UPDATE executemany_multi_bad_attributes SET data=%s WHERE id=%s",
+            [(10, 1), (20, 2)],
+            query_attributes={"n1": 1},
+        )
+
+    assert conn.open
+    cursor.execute(
+        "SELECT id, data FROM executemany_multi_bad_attributes ORDER BY id"
+    )
+    assert cursor.fetchall() == ((1, 0), (2, 0))
 
 
 @pytest.mark.parametrize(
@@ -799,3 +830,48 @@ def test_callproc_escaping():
         assert cur.fetchone()[0] == 246
     finally:
         cur.execute("DROP PROCEDURE IF EXISTS `foo.bar`")
+
+
+@pytest.mark.skipif(
+    not _mysql.HAVE_QUERY_ATTRIBUTES,
+    reason="client library does not provide mysql_bind_param()",
+)
+def test_execute_query_attributes():
+    conn = connect()
+    cursor = conn.cursor()
+    cursor.execute(
+        "SELECT mysql_query_attribute_string('n1'),"
+        " mysql_query_attribute_string('traceparent')",
+        query_attributes={
+            "n1": "v1",
+            "traceparent": "00-00000000000000000000000000000001-0000000000000001-01",
+        },
+    )
+    assert cursor.fetchone() == (
+        "v1",
+        "00-00000000000000000000000000000001-0000000000000001-01",
+    )
+    # Attributes apply to one statement only and are then cleared.
+    cursor.execute(
+        "SELECT mysql_query_attribute_string('n1'),"
+        " mysql_query_attribute_string('traceparent')"
+    )
+    assert cursor.fetchone() == (None, None)
+
+
+@pytest.mark.skipif(
+    not _mysql.HAVE_QUERY_ATTRIBUTES,
+    reason="client library does not provide mysql_bind_param()",
+)
+def test_executemany_query_attributes():
+    conn = connect()
+    cursor = conn.cursor()
+    cursor.execute("CREATE TABLE query_attributes_test (c1 VARCHAR(64))")
+    _tables.append("query_attributes_test")
+    cursor.executemany(
+        "INSERT INTO query_attributes_test VALUES (mysql_query_attribute_string('n1'))",
+        [(), ()],
+        query_attributes={"n1": "v1"},
+    )
+    cursor.execute("SELECT c1 FROM query_attributes_test ORDER BY c1")
+    assert cursor.fetchall() == (("v1",), ("v1",))
