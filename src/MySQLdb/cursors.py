@@ -6,7 +6,12 @@ default, MySQLdb uses the Cursor class.
 
 import re
 
-from ._exceptions import InternalError, MySQLError, ProgrammingError
+from ._exceptions import (
+    InternalError,
+    MySQLError,
+    NotSupportedError,
+    ProgrammingError,
+)
 from .constants import CLIENT, CR
 
 _EXECUTEMANY_MULTI_SEPARATOR = b"\n;\n"
@@ -384,9 +389,14 @@ class BaseCursor:
         query_started = False
         try:
             query_started = True
-            self._call_maybe_with_query_attributes(
-                self.execute, query, query_attributes=query_attributes
-            )
+            try:
+                self._call_maybe_with_query_attributes(
+                    self.execute, query, query_attributes=query_attributes
+                )
+            except (TypeError, ValueError, NotSupportedError):
+                # Query attribute validation failed before anything was sent.
+                query_started = False
+                raise
             if self.description is not None:
                 self._raise_multi_statement_result_mismatch(db)
             rows = self.rowcount

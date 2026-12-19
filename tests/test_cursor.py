@@ -502,6 +502,32 @@ def test_executemany_multi_sql_error(args, expected_ids):
     assert tuple(row[0] for row in cursor.fetchall()) == expected_ids
 
 
+def test_executemany_multi_invalid_query_attributes_keeps_connection():
+    conn = connect(executemany_fallback="multi")
+    cursor = conn.cursor()
+    cursor.execute(
+        "CREATE TABLE executemany_multi_bad_attributes "
+        "(id int primary key, data int)"
+    )
+    _tables.append("executemany_multi_bad_attributes")
+    cursor.execute(
+        "INSERT INTO executemany_multi_bad_attributes VALUES (1, 0), (2, 0)"
+    )
+
+    with pytest.raises(TypeError):
+        cursor.executemany(
+            "UPDATE executemany_multi_bad_attributes SET data=%s WHERE id=%s",
+            [(10, 1), (20, 2)],
+            query_attributes={"n1": 1},
+        )
+
+    assert conn.open
+    cursor.execute(
+        "SELECT id, data FROM executemany_multi_bad_attributes ORDER BY id"
+    )
+    assert cursor.fetchall() == ((1, 0), (2, 0))
+
+
 @pytest.mark.parametrize(
     "Cursor", [MySQLdb.cursors.Cursor, MySQLdb.cursors.SSCursor]
 )
