@@ -2349,11 +2349,14 @@ _mysql_prepare_query_attributes(PyObject *input,
         key = PySequence_Fast_GET_ITEM(pair_seq, 0);
         value = PySequence_Fast_GET_ITEM(pair_seq, 1);
         key_bytes = _mysql_query_attribute_bytes(key, "name", encoding);
+        if (key_bytes == NULL) {
+            Py_DECREF(pair_seq);
+            goto fail;
+        }
         value_bytes = _mysql_query_attribute_bytes(value, "value", encoding);
         Py_DECREF(pair_seq);
-        if (key_bytes == NULL || value_bytes == NULL) {
-            Py_XDECREF(key_bytes);
-            Py_XDECREF(value_bytes);
+        if (value_bytes == NULL) {
+            Py_DECREF(key_bytes);
             goto fail;
         }
         if (PyBytes_GET_SIZE(key_bytes) == 0) {
