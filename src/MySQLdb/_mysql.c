@@ -2409,6 +2409,18 @@ _mysql_bind_query_attributes(MYSQL *mysql, _mysql_query_attributes *attrs)
 #endif
 }
 
+/* A query can fail before libmysql serializes the attributes, leaving bind
+ * state pointing at the caller's buffers; clear it before freeing them. */
+static void
+_mysql_clear_bound_params(MYSQL *mysql)
+{
+#ifdef HAVE_MYSQL_BIND_PARAM
+    mysql_bind_param(mysql, 0, NULL, NULL);
+#else
+    (void)mysql;
+#endif
+}
+
 static const char _mysql_ConnectionObject_query__doc__[] =
 "Execute a query. store_result() or use_result() will get the\n\
 result set, if any. Non-standard. Use cursor() to create a cursor,\n\
@@ -2453,6 +2465,8 @@ _mysql_ConnectionObject_query(
     Py_BEGIN_ALLOW_THREADS
     r = mysql_real_query(&(self->connection), query, len);
     Py_END_ALLOW_THREADS
+    if (attrs.count > 0)
+        _mysql_clear_bound_params(&(self->connection));
     _mysql_query_attributes_clear(&attrs);
     if (r) {
         PyObject *ret = _mysql_Exception(self);
@@ -2503,6 +2517,8 @@ _mysql_ConnectionObject_send_query(
     Py_BEGIN_ALLOW_THREADS
     r = mysql_send_query(mysql, query, len);
     Py_END_ALLOW_THREADS
+    if (attrs.count > 0)
+        _mysql_clear_bound_params(mysql);
     _mysql_query_attributes_clear(&attrs);
     if (r) {
         PyObject *ret = _mysql_Exception(self);
