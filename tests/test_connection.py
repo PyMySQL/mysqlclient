@@ -331,6 +331,7 @@ def test_query_attributes_unsupported_client(conn):
     "attrs,exc",
     [
         ({"": "v1"}, ValueError),
+        ({"a\0b": "v1"}, ValueError),
         ({1: "v1"}, TypeError),
         ({"n1": 1}, TypeError),
         ([("n1", "v1")], TypeError),

@@ -2363,6 +2363,14 @@ _mysql_prepare_query_attributes(PyObject *input,
                             "query attribute name must not be empty");
             goto fail;
         }
+        if (memchr(PyBytes_AS_STRING(key_bytes), '\0',
+                   PyBytes_GET_SIZE(key_bytes)) != NULL) {
+            Py_DECREF(key_bytes);
+            Py_DECREF(value_bytes);
+            PyErr_SetString(PyExc_ValueError,
+                            "query attribute name must not contain NUL bytes");
+            goto fail;
+        }
         if (PyList_Append(attrs->owned, key_bytes) < 0 ||
             PyList_Append(attrs->owned, value_bytes) < 0) {
             Py_DECREF(key_bytes);
