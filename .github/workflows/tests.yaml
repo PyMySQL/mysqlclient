@@ -64,7 +64,7 @@ jobs:
         run: |
           pytest --cov=MySQLdb tests
 
-      - uses: codecov/codecov-action@v7.1.1
+      - uses: codecov/codecov-action@v7.2.0
 
   django-test:
     name: "Run Django LTS test suite"
